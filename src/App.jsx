@@ -123,13 +123,18 @@ export default function App() {
       loadVoices();
       window.speechSynthesis.onvoiceschanged = loadVoices;
 
-      // 欢迎提示（仅首次加载时）
-      const timer = setTimeout(() => {
-        SpeechSynthesisService.speak(
-          '欢迎使用语音绘图工具。你可以说「画一个红色矩形」来开始。说「帮助」了解更多。',
-          { priority: "low" }
-        );
-      }, 1500);
+      // 欢迎提示（首次访问仅播一次）
+      const welcomed = localStorage.getItem("voice-draw-welcomed");
+      if (!welcomed) {
+        const timer = setTimeout(() => {
+          SpeechSynthesisService.speak(
+            '欢迎使用语音绘图工具。你可以说「画一个红色矩形」来开始。说「帮助」了解更多。',
+            { priority: "low" }
+          );
+          localStorage.setItem("voice-draw-welcomed", "1");
+        }, 1500);
+        return () => { clearTimeout(timer); window.speechSynthesis.onvoiceschanged = null; };
+      }
       return () => { clearTimeout(timer); window.speechSynthesis.onvoiceschanged = null; };
     }
   }, []);

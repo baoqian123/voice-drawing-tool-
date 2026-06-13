@@ -58,15 +58,21 @@ export function useVoiceDraw(excalidrawAPI) {
       uiController.setTranscript(latest.text);
 
       if (latest.isFinal) {
-        const rawText = latest.text.trim();
-        console.log("[useVoiceDraw] 🎤 最终识别:", rawText);
+        // ★ 收集所有候选文本（按置信度降序）
+        const candidates = latest.alternatives || [{ text: latest.text, confidence: latest.confidence }];
+        const allTexts = candidates.map(c => c.text.trim()).filter(t => {
+          const m = t.replace(/[，,。\.！!？?、\s]/g, "");
+          return m.length >= 2;
+        });
 
-        // 过滤噪音：少于 2 字或纯标点视为无效
-        const meaningful = rawText.replace(/[，,。\.！!？?、\s]/g, "");
-        if (meaningful.length < 2) {
-          console.warn("[useVoiceDraw] ⏭️ 文本过短，忽略:", rawText);
+        if (allTexts.length === 0) {
+          console.warn("[useVoiceDraw] ⏭️ 所有候选文本均过短，忽略");
           return;
         }
+
+        const rawText = allTexts[0];
+        console.log("[useVoiceDraw] 🎤 最终识别:", rawText,
+                    allTexts.length > 1 ? `(还有 ${allTexts.length - 1} 个候选)` : "");
 
         // ★ 唤醒词检测
         if (WAKE_WORDS.some(w => rawText.includes(w))) {
@@ -90,7 +96,9 @@ export function useVoiceDraw(excalidrawAPI) {
 
         uiController.setFinalTranscript(rawText);
         uiController.setSpeechState("processing");
-        executeCommand(rawText);
+
+        // ★ 多候选尝试：主候选走 LLM，备选走本地快速解析
+        executeWithRetry(allTexts);
       }
     });
 
@@ -129,18 +137,51 @@ export function useVoiceDraw(excalidrawAPI) {
     });
   }, []);
 
+  // ---- 多候选重试 ----
+
+  const executeWithRetry = useCallback(async (candidates) => {
+    // ① 第一个候选：走完整 LLM 解析
+    let text = candidates[0];
+    let success = await executeCommand(text);
+    if (success) return;
+
+    // ② 后续候选：走本地快速解析（跳过 LLM，降低延迟）
+    for (let i = 1; i < candidates.length; i++) {
+      text = candidates[i];
+      console.log(`[useVoiceDraw] 🔄 尝试备选(${i + 1}/${candidates.length}): "${text}"`);
+      // 临时切换到本地解析
+      const originalProvider = nlpConfig.provider;
+      nlpConfig.provider = "local";
+      success = await executeCommand(text);
+      nlpConfig.provider = originalProvider;
+      if (success) {
+        uiController.addToast(`🔊 已自动切换到备选识别结果`, "info");
+        return;
+      }
+    }
+
+    // ③ 全部失败 → 显示推荐指令
+    const allTexts = candidates.map(c => `"${c}"`).join(", ");
+    console.warn(`[useVoiceDraw] ❌ 所有候选均无法解析: ${allTexts}`);
+    uiController.showError(
+      `未识别到有效绘图指令。\n候选: ${allTexts}\n\n试试说: "画一个红色矩形" 或 "帮助"`,
+      null, false
+    );
+    SpeechSynthesisService.speak("抱歉，没听清。请说「画一个红色矩形」试试，或说「帮助」了解用法。", { priority: "high" });
+  }, [executeCommand]);
+
   // ---- 指令执行（核心链路） ----
 
   const executeCommand = useCallback(async (text) => {
     // 防抖：相同文本 3 秒内不重复执行
     if (text === lastTextRef.current) {
       console.warn("[useVoiceDraw] ⏭️ 重复文本，跳过:", text);
-      return;
+      return false;
     }
     // 防止并发执行
     if (executingRef.current) {
       console.warn("[useVoiceDraw] ⏭️ 正在执行中，跳过:", text);
-      return;
+      return false;
     }
     lastTextRef.current = text;
     executingRef.current = true;
@@ -151,7 +192,7 @@ export function useVoiceDraw(excalidrawAPI) {
     if (!DrawingService.isReady()) {
       console.error("[useVoiceDraw] ❌ DrawingService 未就绪！");
       uiController.showError("画布引擎未就绪，请稍候再试", null, false);
-      return;
+      return false;
     }
 
     try {
@@ -216,7 +257,7 @@ export function useVoiceDraw(excalidrawAPI) {
           '说出「帮助」可以再次听到这段说明。',
           { priority: "high" }
         );
-        return;
+        return true;
       }
 
       if (parseResult.parsed && parseResult.commands.length > 0) {
@@ -238,7 +279,7 @@ export function useVoiceDraw(excalidrawAPI) {
               null,
               false
             );
-            return;
+            return false;
           }
         }
 
@@ -295,6 +336,8 @@ export function useVoiceDraw(excalidrawAPI) {
           // 记录上下文
           ContextService.recordCommand(text, parseResult.commands, execResult);
         }
+        // ★ 返回 true 表示成功
+        return true;
         // 执行完成后立即更新历史快照
         if (historyId) {
           const snap = captureSnapshot();
@@ -314,10 +357,12 @@ export function useVoiceDraw(excalidrawAPI) {
         }
       } else {
         console.warn("[useVoiceDraw] ⚠️ 解析结果不可执行 (parsed=false 或无 commands)");
+        return false;
       }
     } catch (err) {
       console.error("[useVoiceDraw] 💥 executeCommand 异常:", err.stack || err);
       uiController.showError(`指令处理异常: ${err.message}`);
+      return false;
     } finally {
       // 3 秒后允许再次执行相同文本
       setTimeout(() => { lastTextRef.current = ""; }, 3000);

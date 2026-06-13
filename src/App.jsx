@@ -126,7 +126,7 @@ export default function App() {
       // 欢迎提示（仅首次加载时）
       const timer = setTimeout(() => {
         SpeechSynthesisService.speak(
-          "欢迎使用语音绘图工具。你可以说"画一个红色矩形"来开始。说"帮助"了解更多。",
+          '欢迎使用语音绘图工具。你可以说「画一个红色矩形」来开始。说「帮助」了解更多。',
           { priority: "low" }
         );
       }, 1500);

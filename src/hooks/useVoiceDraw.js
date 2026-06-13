@@ -71,8 +71,15 @@ export function useVoiceDraw(excalidrawAPI) {
         }
 
         const rawText = allTexts[0];
+        const confidence = candidates[0]?.confidence || 0;
         console.log("[useVoiceDraw] 🎤 最终识别:", rawText,
-                    allTexts.length > 1 ? `(还有 ${allTexts.length - 1} 个候选)` : "");
+                    `置信度:${Math.round(confidence * 100)}%`,
+                    allTexts.length > 1 ? `备选:${allTexts.slice(1).join(" | ")}` : "");
+
+        // ★ 低置信度警告
+        if (confidence < 0.5 && allTexts[0].length < 10) {
+          uiController.addToast(`⚠️ 识别置信度较低 (${Math.round(confidence * 100)}%)，建议大声说慢一点或切到文本输入`, "warning");
+        }
 
         // ★ 唤醒词检测
         if (WAKE_WORDS.some(w => rawText.includes(w))) {
@@ -392,14 +399,16 @@ export function useVoiceDraw(excalidrawAPI) {
     }
 
     // ③ 全部失败 → 提示用户
-    const allTexts = candidates.map(c => `"${c}"`).join(", ");
-    console.warn(`[useVoiceDraw] ❌ 所有候选均无法解析: ${allTexts}`);
+    const confStr = candidates[0]?.confidence ? ` (置信度 ${Math.round(candidates[0].confidence * 100)}%)` : "";
+    console.warn(`[useVoiceDraw] ❌ 所有候选均无法解析:`, candidates.map(c => c.text));
     uiController.showError(
-      `未识别到有效绘图指令。\n候选: ${allTexts}\n\n试试说: "画一个红色矩形" 或 "帮助"`,
+      `未识别到有效绘图指令${confStr}。\n\n` +
+      `你说的是: "${candidates[0]?.text || candidates[0]}"\n\n` +
+      `建议: ① 说慢一点、大声一点\n② 点右侧的快捷指令\n③ 切换文本输入直接打字`,
       null, false
     );
     SpeechSynthesisService.speak(
-      "抱歉，没听清。请说「画一个红色矩形」试试，或说「帮助」了解用法。",
+      "抱歉，没听清。请说慢一点，或者切换到文本输入直接打字。",
       { priority: "high" }
     );
   }, []);

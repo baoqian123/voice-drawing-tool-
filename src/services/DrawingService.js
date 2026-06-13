@@ -630,7 +630,7 @@ class DrawingServiceImpl {
 
     this._lastPosition = { x: cx + displayW + drawingConfig.elementSpacing, y: cy };
     this._elementCount++;
-    this._recentElements.push({ id: imageElement.id, x: cx, y: cy, width: displayW, height: displayH });
+    this._recentElements.push({ id: imageElement.id, type: "image", x: cx, y: cy, width: displayW, height: displayH, fileId, color: "transparent", bgColor: "transparent" });
 
     console.log("[DrawingService] 🟢 文生图插入完成, id:", imageElement.id);
     return { success: true, elementId: imageElement.id };

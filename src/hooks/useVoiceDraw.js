@@ -182,35 +182,70 @@ export function useVoiceDraw(excalidrawAPI) {
 
       // 先记录历史（执行后更新快照）
       const historyId = uiController.setParseResult(parseResult, null);
-      const captureSnapshot = () => {
-        try {
+      /**
+       * 捕获画布快照（带重试，专门处理文生图异步渲染延迟）
+       * @param {number} retries - 剩余重试次数
+       * @param {number} delayMs - 本次延迟
+       */
+      const captureSnapshot = async (retries = 3, delayMs = 800) => {
+        const attempt = async () => {
           if (!DrawingService.isReady()) return null;
           const api = DrawingService._api;
 
           // 方案 A: 从 API 直接获取
           let elements = [];
           let files = {};
-          try { elements = api.getSceneElements() || []; } catch(e) { console.warn("[useVoiceDraw] 📸 getSceneElements 异常:", e); }
-          try { files = api.getFiles() || {}; } catch(e) { console.warn("[useVoiceDraw] 📸 getFiles 异常:", e); }
+          try { elements = api.getSceneElements() || []; } catch(e) {}
+          try { files = api.getFiles() || {}; } catch(e) {}
 
-          // 方案 B（兜底）: 从 canvas auto-save localStorage 读取
-          if (elements.length === 0 && Object.keys(files).length === 0) {
+          // 方案 B: 从 localStorage autosave 兜底
+          if (elements.length === 0) {
             try {
               const raw = localStorage.getItem("voice-draw-autosave");
               if (raw) {
                 const data = JSON.parse(raw);
-                elements = data.elements || [];
-                files = data.files || {};
-                console.log("[useVoiceDraw] 📸 从 localStorage 兜底读取:", elements.length, "elements,", Object.keys(files).length, "files");
+                if (data.elements?.length > 0) {
+                  elements = data.elements;
+                  files = data.files || {};
+                  console.log("[useVoiceDraw] 📸 localStorage 兜底:", elements.length, "elements");
+                }
               }
             } catch(e) {}
           }
 
-          return { elements, files };
-        } catch (e) {
-          console.error("[useVoiceDraw] 📸 captureSnapshot 异常:", e);
-          return null;
+          // 方案 C: 从 DrawingService 内部状态直接构建
+          if (elements.length === 0 && DrawingService._recentElements?.length > 0) {
+            console.log("[useVoiceDraw] 📸 从 DrawingService._recentElements 构建快照");
+            elements = DrawingService._recentElements.map(el => ({
+              id: el.id, type: el.type || "image",
+              x: el.x, y: el.y, width: el.width, height: el.height,
+              strokeColor: el.color || "#1e1e1e", backgroundColor: el.bgColor || "transparent",
+              fileId: el.fileId,
+            }));
+          }
+
+          return elements.length > 0 ? { elements, files } : null;
+        };
+
+        // 立即尝试
+        let snap = await attempt();
+        if (snap) return snap;
+
+        // 重试（文生图渲染可能延迟）
+        while (retries > 0) {
+          retries--;
+          console.log(`[useVoiceDraw] 📸 快照为空，${delayMs}ms 后重试 (剩余 ${retries + 1} 次)...`);
+          await new Promise(r => setTimeout(r, delayMs));
+          snap = await attempt();
+          if (snap) {
+            console.log(`[useVoiceDraw] 📸 重试成功: ${snap.elements.length} elements`);
+            return snap;
+          }
+          delayMs *= 1.5; // 指数退避
         }
+
+        console.warn("[useVoiceDraw] 📸 所有重试耗尽，快照为空");
+        return null;
       };
 
       // ② 执行
@@ -303,22 +338,16 @@ export function useVoiceDraw(excalidrawAPI) {
           // 记录上下文
           ContextService.recordCommand(text, parseResult.commands, execResult);
         }
-        // 执行完成后立即更新历史快照
+        // 执行完成后捕获快照（异步，带重试，特别处理文生图延迟）
         if (historyId) {
-          const snap = captureSnapshot();
-          console.log("[useVoiceDraw] 📸 快照:", snap ? `elements=${snap.elements?.length || 0} files=${Object.keys(snap.files || {}).length}` : "null");
-          if (snap && snap.elements?.length > 0) {
-            uiController.updateHistorySnapshot(historyId, snap);
-          } else {
-            // 延迟重试一次（文生图可能需要等渲染）
-            setTimeout(() => {
-              const retrySnap = captureSnapshot();
-              console.log("[useVoiceDraw] 📸 重试快照:", retrySnap ? `elements=${retrySnap.elements?.length || 0}` : "null");
-              if (retrySnap && retrySnap.elements?.length > 0) {
-                uiController.updateHistorySnapshot(historyId, retrySnap);
-              }
-            }, 2000);
-          }
+          captureSnapshot().then(snap => {
+            console.log("[useVoiceDraw] 📸 快照:", snap ? `elements=${snap.elements?.length || 0} files=${Object.keys(snap.files || {}).length}` : "null");
+            if (snap) {
+              uiController.updateHistorySnapshot(historyId, snap);
+            } else {
+              console.warn("[useVoiceDraw] 📸 快照捕获失败，此次操作无法恢复");
+            }
+          });
         }
         // ★ 返回 true 表示成功
         return true;

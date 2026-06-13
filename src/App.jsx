@@ -125,17 +125,20 @@ export default function App() {
 
       // 欢迎提示（首次访问仅播一次）
       const welcomed = localStorage.getItem("voice-draw-welcomed");
+      let timer = null;
       if (!welcomed) {
-        const timer = setTimeout(() => {
+        timer = setTimeout(() => {
           SpeechSynthesisService.speak(
             '欢迎使用语音绘图工具。你可以说「画一个红色矩形」来开始。说「帮助」了解更多。',
             { priority: "low" }
           );
           localStorage.setItem("voice-draw-welcomed", "1");
         }, 1500);
-        return () => { clearTimeout(timer); window.speechSynthesis.onvoiceschanged = null; };
       }
-      return () => { clearTimeout(timer); window.speechSynthesis.onvoiceschanged = null; };
+      return () => {
+        if (timer) clearTimeout(timer);
+        window.speechSynthesis.onvoiceschanged = null;
+      };
     }
   }, []);
 

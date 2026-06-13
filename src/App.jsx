@@ -56,8 +56,26 @@ function saveData(elements, appState, files) {
     };
     const json = JSON.stringify(minimal);
     const sizeKB = Math.round(json.length / 1024);
-    if (sizeKB > 4000) console.warn(`[App] ⚠️ 保存数据 ${sizeKB}KB，接近 localStorage 限制 (5MB)`);
-    localStorage.setItem(STORAGE_KEY, json);
+
+    // 超限时按最近使用保留图片，丢掉旧的
+    if (sizeKB > 4000 && Object.keys(imageFiles).length > 1) {
+      console.warn(`[App] ⚠️ 保存数据 ${sizeKB}KB 超限，移除旧图片...`);
+      const sorted = Object.entries(imageFiles).sort((a, b) => (b[1].created || 0) - (a[1].created || 0));
+      // 只保留最近 1 张图片
+      const keep = Object.fromEntries(sorted.slice(0, 1));
+      minimal.files = keep;
+      const slimJson = JSON.stringify(minimal);
+      const slimKB = Math.round(slimJson.length / 1024);
+      try { localStorage.setItem(STORAGE_KEY, slimJson); } catch {}
+      console.log(`[App] 💾 已保存(精简): ${slimKB}KB, elements=${minimal.elements.length}, images=${Object.keys(keep).length}`);
+      return;
+    }
+
+    try { localStorage.setItem(STORAGE_KEY, json); } catch {
+      console.warn(`[App] 💾 写入失败 (${sizeKB}KB)，尝试移除所有图片...`);
+      const noImg = { ...minimal, files: {} };
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(noImg)); } catch {}
+    }
     console.log(`[App] 💾 已保存: ${sizeKB}KB, elements=${minimal.elements.length}, images=${Object.keys(minimal.files).length}`);
   } catch (e) {
     console.error("[App] 💾 保存失败:", e.message, "(可能超过 5MB 限制)");

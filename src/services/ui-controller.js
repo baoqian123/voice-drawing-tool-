@@ -247,7 +247,9 @@ class UIController {
       const entry = { ...h };
       if (h.snapshot) {
         const elements = (h.snapshot.elements || []).slice(0, 100).map(el => {
-          const { isDeleted, groupIds, frameId, boundElements, link, locked, index, versionNonce, seed, ...essential } = el;
+          const { isDeleted, versionNonce, seed, updated, ...essential } = el;
+          if (essential.boundElements === undefined) essential.boundElements = null;
+          if (essential.groupIds === undefined) essential.groupIds = [];
           return essential;
         });
         entry.snapshot = { elements };

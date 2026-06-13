@@ -137,39 +137,6 @@ export function useVoiceDraw(excalidrawAPI) {
     });
   }, []);
 
-  // ---- 多候选重试 ----
-
-  const executeWithRetry = useCallback(async (candidates) => {
-    // ① 第一个候选：走完整 LLM 解析
-    let text = candidates[0];
-    let success = await executeCommand(text);
-    if (success) return;
-
-    // ② 后续候选：走本地快速解析（跳过 LLM，降低延迟）
-    for (let i = 1; i < candidates.length; i++) {
-      text = candidates[i];
-      console.log(`[useVoiceDraw] 🔄 尝试备选(${i + 1}/${candidates.length}): "${text}"`);
-      // 临时切换到本地解析
-      const originalProvider = nlpConfig.provider;
-      nlpConfig.provider = "local";
-      success = await executeCommand(text);
-      nlpConfig.provider = originalProvider;
-      if (success) {
-        uiController.addToast(`🔊 已自动切换到备选识别结果`, "info");
-        return;
-      }
-    }
-
-    // ③ 全部失败 → 显示推荐指令
-    const allTexts = candidates.map(c => `"${c}"`).join(", ");
-    console.warn(`[useVoiceDraw] ❌ 所有候选均无法解析: ${allTexts}`);
-    uiController.showError(
-      `未识别到有效绘图指令。\n候选: ${allTexts}\n\n试试说: "画一个红色矩形" 或 "帮助"`,
-      null, false
-    );
-    SpeechSynthesisService.speak("抱歉，没听清。请说「画一个红色矩形」试试，或说「帮助」了解用法。", { priority: "high" });
-  }, [executeCommand]);
-
   // ---- 指令执行（核心链路） ----
 
   const executeCommand = useCallback(async (text) => {
@@ -336,8 +303,6 @@ export function useVoiceDraw(excalidrawAPI) {
           // 记录上下文
           ContextService.recordCommand(text, parseResult.commands, execResult);
         }
-        // ★ 返回 true 表示成功
-        return true;
         // 执行完成后立即更新历史快照
         if (historyId) {
           const snap = captureSnapshot();
@@ -355,6 +320,8 @@ export function useVoiceDraw(excalidrawAPI) {
             }, 2000);
           }
         }
+        // ★ 返回 true 表示成功
+        return true;
       } else {
         console.warn("[useVoiceDraw] ⚠️ 解析结果不可执行 (parsed=false 或无 commands)");
         return false;
@@ -368,6 +335,44 @@ export function useVoiceDraw(excalidrawAPI) {
       setTimeout(() => { lastTextRef.current = ""; }, 3000);
       executingRef.current = false;
     }
+  }, []);
+
+  // ---- 多候选重试（依赖 executeCommand，必须在其后声明）----
+
+  const executeCommandRef = useRef(executeCommand);
+  executeCommandRef.current = executeCommand;
+
+  const executeWithRetry = useCallback(async (candidates) => {
+    // ① 第一个候选：走完整 LLM 解析
+    let text = candidates[0];
+    let success = await executeCommandRef.current(text);
+    if (success) return;
+
+    // ② 后续候选：走本地快速解析（跳过 LLM，降低延迟）
+    for (let i = 1; i < candidates.length; i++) {
+      text = candidates[i];
+      console.log(`[useVoiceDraw] 🔄 尝试备选(${i + 1}/${candidates.length}): "${text}"`);
+      const originalProvider = nlpConfig.provider;
+      nlpConfig.provider = "local";
+      success = await executeCommandRef.current(text);
+      nlpConfig.provider = originalProvider;
+      if (success) {
+        uiController.addToast("🔊 已自动切换到备选识别结果", "info");
+        return;
+      }
+    }
+
+    // ③ 全部失败 → 提示用户
+    const allTexts = candidates.map(c => `"${c}"`).join(", ");
+    console.warn(`[useVoiceDraw] ❌ 所有候选均无法解析: ${allTexts}`);
+    uiController.showError(
+      `未识别到有效绘图指令。\n候选: ${allTexts}\n\n试试说: "画一个红色矩形" 或 "帮助"`,
+      null, false
+    );
+    SpeechSynthesisService.speak(
+      "抱歉，没听清。请说「画一个红色矩形」试试，或说「帮助」了解用法。",
+      { priority: "high" }
+    );
   }, []);
 
   // ---- 麦克风切换 ----

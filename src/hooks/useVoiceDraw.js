@@ -1,0 +1,407 @@
+/**
+ * useVoiceDraw.js — 语音绘图主逻辑 Hook
+ *
+ * 职责：编排 SpeechRecognition → NLU → DrawingService 完整链路
+ */
+
+import { useState, useEffect, useCallback, useRef } from "react";
+import SpeechRecognitionService, {
+  SpeechState,
+  SpeechErrorCode,
+} from "../services/SpeechRecognitionService.js";
+import SpeechSynthesisService from "../services/SpeechSynthesisService.js";
+import DrawingService from "../services/DrawingService.js";
+import { parseCommand } from "../services/command-parser.js";
+import NlpService from "../services/nlp-service.js";
+import uiController from "../services/ui-controller.js";
+import ContextService from "../services/context-service.js";
+import { nlp as nlpConfig, imageGen as imgConfig, WAKE_WORDS, SLEEP_WORDS, HELP_KEYWORDS } from "../config.js";
+
+export function useVoiceDraw(excalidrawAPI) {
+  const [uiState, setUiState] = useState(uiController.getState());
+  const [isListening, setIsListening] = useState(false);
+  const isListeningRef = useRef(false);
+  const executingRef = useRef(false);          // 防止重复执行
+  const lastTextRef = useRef("");              // 防止同一文本重复提交
+
+  // ---- 绑定 Excalidraw API ----
+
+  useEffect(() => {
+    if (excalidrawAPI) {
+      console.log("[useVoiceDraw] 🔌 API 对象到达, id:", excalidrawAPI.id,
+                  "isDestroyed:", excalidrawAPI.isDestroyed,
+                  "getSceneElements:", typeof excalidrawAPI.getSceneElements);
+      DrawingService.bind(excalidrawAPI);
+      console.log("[useVoiceDraw] ✅ DrawingService.bind 完成, isReady:", DrawingService.isReady());
+    } else {
+      console.warn("[useVoiceDraw] ⚠️ API 为 null/undefined — 等 onExcalidrawAPI 回调");
+    }
+  }, [excalidrawAPI]);
+
+  // ---- 订阅 UI 状态 ----
+
+  useEffect(() => {
+    const unsubscribe = uiController.subscribe(setUiState);
+    return unsubscribe;
+  }, []);
+
+  // ---- 初始化语音识别 ----
+
+  useEffect(() => {
+    const supported = SpeechRecognitionService.isSupported();
+    uiController.setSpeechReady(supported);
+    if (!supported) uiController.setInputMode("text");
+
+    SpeechRecognitionService.onResult((results) => {
+      if (!isListeningRef.current) return;
+      const latest = results[results.length - 1];
+      uiController.setTranscript(latest.text);
+
+      if (latest.isFinal) {
+        const rawText = latest.text.trim();
+        console.log("[useVoiceDraw] 🎤 最终识别:", rawText);
+
+        // 过滤噪音：少于 2 字或纯标点视为无效
+        const meaningful = rawText.replace(/[，,。\.！!？?、\s]/g, "");
+        if (meaningful.length < 2) {
+          console.warn("[useVoiceDraw] ⏭️ 文本过短，忽略:", rawText);
+          return;
+        }
+
+        // ★ 唤醒词检测
+        if (WAKE_WORDS.some(w => rawText.includes(w))) {
+          console.log("[useVoiceDraw] 🌅 唤醒词检测到:", rawText);
+          SpeechSynthesisService.speak("语音绘图已启动，请说出绘图指令", { priority: "high" });
+          uiController.addToast("🎤 语音控制已激活", "success");
+          return;
+        }
+
+        // ★ 休眠词检测
+        if (SLEEP_WORDS.some(w => rawText.includes(w))) {
+          console.log("[useVoiceDraw] 🌙 休眠词检测到:", rawText);
+          SpeechSynthesisService.speak("语音控制已暂停", { priority: "high" });
+          SpeechRecognitionService.stop();
+          setIsListening(false);
+          isListeningRef.current = false;
+          uiController.setSpeechState("idle");
+          uiController.addToast("🌙 语音控制已暂停", "info");
+          return;
+        }
+
+        uiController.setFinalTranscript(rawText);
+        uiController.setSpeechState("processing");
+        executeCommand(rawText);
+      }
+    });
+
+    SpeechRecognitionService.onError((error) => {
+      console.error("[useVoiceDraw] 语音识别错误:", error.code, error.message);
+      if (error.code === SpeechErrorCode.UNSUPPORTED) {
+        uiController.setSpeechReady(false);
+        uiController.setInputMode("text");
+        uiController.showError(error.message);
+      } else if (error.code === SpeechErrorCode.PERMISSION_DENIED) {
+        uiController.showError(error.message);
+      } else if (error.code === SpeechErrorCode.TIMEOUT) {
+        uiController.addToast(error.message, "warning");
+      } else {
+        uiController.showError(error.message);
+      }
+
+      const failCount = SpeechRecognitionService.getFailCount();
+      if (failCount >= 3 && uiController.getState().inputMode === "voice") {
+        uiController.setInputMode("text");
+        uiController.addToast("语音识别连续失败，已自动切换为文本输入模式", "warning");
+      }
+      setIsListening(false);
+      isListeningRef.current = false;
+    });
+
+    SpeechRecognitionService.onStateChange((state) => {
+      uiController.setSpeechState(state);
+      if (state === SpeechState.LISTENING) {
+        setIsListening(true);
+        isListeningRef.current = true;
+      } else if (state === SpeechState.IDLE || state === SpeechState.ERROR) {
+        setIsListening(false);
+        isListeningRef.current = false;
+      }
+    });
+  }, []);
+
+  // ---- 指令执行（核心链路） ----
+
+  const executeCommand = useCallback(async (text) => {
+    // 防抖：相同文本 3 秒内不重复执行
+    if (text === lastTextRef.current) {
+      console.warn("[useVoiceDraw] ⏭️ 重复文本，跳过:", text);
+      return;
+    }
+    // 防止并发执行
+    if (executingRef.current) {
+      console.warn("[useVoiceDraw] ⏭️ 正在执行中，跳过:", text);
+      return;
+    }
+    lastTextRef.current = text;
+    executingRef.current = true;
+
+    console.log("[useVoiceDraw] 🚀 executeCommand 开始, text:", text);
+    console.log("[useVoiceDraw] DrawingService.isReady =", DrawingService.isReady());
+
+    if (!DrawingService.isReady()) {
+      console.error("[useVoiceDraw] ❌ DrawingService 未就绪！");
+      uiController.showError("画布引擎未就绪，请稍候再试", null, false);
+      return;
+    }
+
+    try {
+      // ① 解析 — 没有 LLM Key 时直接走本地，不浪费请求
+      let parseResult;
+      const hasLLMKey = !!import.meta.env.VITE_LLM_API_KEY;
+      if (nlpConfig.provider === "llm" && hasLLMKey) {
+        parseResult = await NlpService.parse(text);
+      } else {
+        parseResult = parseCommand(text);
+      }
+
+      console.log("[useVoiceDraw] 📋 解析结果:", {
+        parsed: parseResult.parsed,
+        commandCount: parseResult.commands.length,
+        commands: parseResult.commands.map((c) => `${c.action}${c.color ? "(" + c.color + ")" : ""}`),
+        message: parseResult.message,
+        hasLLMKey,
+      });
+
+      // 先记录历史（执行后更新快照）
+      const historyId = uiController.setParseResult(parseResult, null);
+      const captureSnapshot = () => {
+        try {
+          if (!DrawingService.isReady()) return null;
+          const api = DrawingService._api;
+
+          // 方案 A: 从 API 直接获取
+          let elements = [];
+          let files = {};
+          try { elements = api.getSceneElements() || []; } catch(e) { console.warn("[useVoiceDraw] 📸 getSceneElements 异常:", e); }
+          try { files = api.getFiles() || {}; } catch(e) { console.warn("[useVoiceDraw] 📸 getFiles 异常:", e); }
+
+          // 方案 B（兜底）: 从 canvas auto-save localStorage 读取
+          if (elements.length === 0 && Object.keys(files).length === 0) {
+            try {
+              const raw = localStorage.getItem("voice-draw-autosave");
+              if (raw) {
+                const data = JSON.parse(raw);
+                elements = data.elements || [];
+                files = data.files || {};
+                console.log("[useVoiceDraw] 📸 从 localStorage 兜底读取:", elements.length, "elements,", Object.keys(files).length, "files");
+              }
+            } catch(e) {}
+          }
+
+          return { elements, files };
+        } catch (e) {
+          console.error("[useVoiceDraw] 📸 captureSnapshot 异常:", e);
+          return null;
+        }
+      };
+
+      // ② 执行
+      // ★ 处理 help 指令（TTS 播报帮助文本）
+      if (parseResult.parsed && parseResult.commands.length === 1 && parseResult.commands[0].action === "help") {
+        uiController.showSuccess("已列出所有可用指令");
+        SpeechSynthesisService.speak(
+          '你好，这是语音绘图助手。你可以说「画一个红色的矩形」来开始创作。' +
+          '支持矩形、圆形、菱形、箭头、直线和文字。' +
+          '也可以说「画三个蓝色矩形排成一行」「把所有圆形改成红色」「左对齐」等复合指令。' +
+          '说出「帮助」可以再次听到这段说明。',
+          { priority: "high" }
+        );
+        return;
+      }
+
+      if (parseResult.parsed && parseResult.commands.length > 0) {
+        const hasImageCmd = parseResult.commands.some(c => c.action === "image");
+
+        // 文生图未启用 → 提示用户说具体的绘图指令
+        if (hasImageCmd && !imgConfig.enabled) {
+          const imgCmd = parseResult.commands.find(c => c.action === "image");
+          const desc = imgCmd.text || "图片";
+          console.log("[useVoiceDraw] 🎨 文生图未启用，提示用户改用具体绘图指令");
+          // 过滤掉 image 指令，剩余指令继续执行
+          const nonImageCmds = parseResult.commands.filter(c => c.action !== "image");
+          if (nonImageCmds.length > 0) {
+            parseResult.commands = nonImageCmds;
+            uiController.setParseResult(parseResult);
+          } else {
+            uiController.showError(
+              `图片生成功能不可用（需要 Kling 模型权限）。\n请直接说具体的绘图指令，如"画一个红色的矩形"或"画一个用户登录的流程图"。`,
+              null,
+              false
+            );
+            return;
+          }
+        }
+
+        let execResult;
+
+        if (hasImageCmd && imgConfig.enabled) {
+          const imgCmd = parseResult.commands.find(c => c.action === "image");
+          uiController.startImageGen(imgCmd.text || "AI 绘画");
+          const ticker = setInterval(() => uiController.tickImageGen(), 1000);
+          try {
+            console.log("[useVoiceDraw] ▶️ 开始执行（含文生图）...");
+            execResult = await DrawingService.executeBatch(parseResult.commands);
+            const imgResult = execResult.results.find(r => r.elementId);
+            uiController.finishImageGen(execResult.success, imgResult ? "🎨 图片已插入画布" : undefined);
+          } finally {
+            clearInterval(ticker);
+          }
+        } else if (!hasImageCmd) {
+          console.log("[useVoiceDraw] ▶️ 开始执行", parseResult.commands.length, "条命令...");
+          execResult = await DrawingService.executeBatch(parseResult.commands);
+          console.log("[useVoiceDraw] 🏁 执行完成:", execResult.success ? "成功" : "有失败项");
+        }
+
+        if (execResult && !execResult.success) {
+          const failures = execResult.results.filter((r) => !r.success);
+          console.error("[useVoiceDraw] 失败详情:", failures.map((f) => f.error));
+          uiController.showError(`指令执行失败: ${failures.map((f) => f.error).join("; ")}`, null, false);
+          SpeechSynthesisService.speak(`抱歉，指令执行失败。${failures[0]?.error || "请重试"}`, { priority: "high" });
+        } else if (execResult) {
+          const elements = DrawingService.getElements();
+          console.log("[useVoiceDraw] 🔍 画布当前元素数:", elements.length);
+          // 更新上下文
+          ContextService.syncElements(elements);
+
+          // TTS 播报结果（编辑类指令的 message 直接播报）
+          let ttsMsg = "";
+          const results = execResult.results || [];
+          for (const r of results) {
+            if (r.message) { ttsMsg = r.message; break; }
+          }
+          if (!ttsMsg) {
+            const newElements = elements.slice(-parseResult.commands.length);
+            if (newElements.length > 0 && !parseResult.commands.some(c => ["align","distribute","reorder","modify","move","select","view"].includes(c.action))) {
+              const types = [...new Set(newElements.map(e => {
+                const m = { rectangle: "矩形", ellipse: "圆形", diamond: "菱形", arrow: "箭头", line: "直线", text: "文字", image: "图片" };
+                return m[e.type] || e.type;
+              }))];
+              ttsMsg = `已绘制 ${newElements.length} 个元素：${types.join("、")}`;
+            } else {
+              ttsMsg = parseResult.message?.replace("✅", "").replace("⚡", "").replace("🤖", "").trim() || "指令已执行";
+            }
+          }
+          if (ttsMsg) SpeechSynthesisService.speak(ttsMsg, { priority: "normal" });
+          // 记录上下文
+          ContextService.recordCommand(text, parseResult.commands, execResult);
+        }
+        // 执行完成后立即更新历史快照
+        if (historyId) {
+          const snap = captureSnapshot();
+          console.log("[useVoiceDraw] 📸 快照:", snap ? `elements=${snap.elements?.length || 0} files=${Object.keys(snap.files || {}).length}` : "null");
+          if (snap && snap.elements?.length > 0) {
+            uiController.updateHistorySnapshot(historyId, snap);
+          } else {
+            // 延迟重试一次（文生图可能需要等渲染）
+            setTimeout(() => {
+              const retrySnap = captureSnapshot();
+              console.log("[useVoiceDraw] 📸 重试快照:", retrySnap ? `elements=${retrySnap.elements?.length || 0}` : "null");
+              if (retrySnap && retrySnap.elements?.length > 0) {
+                uiController.updateHistorySnapshot(historyId, retrySnap);
+              }
+            }, 2000);
+          }
+        }
+      } else {
+        console.warn("[useVoiceDraw] ⚠️ 解析结果不可执行 (parsed=false 或无 commands)");
+      }
+    } catch (err) {
+      console.error("[useVoiceDraw] 💥 executeCommand 异常:", err.stack || err);
+      uiController.showError(`指令处理异常: ${err.message}`);
+    } finally {
+      // 3 秒后允许再次执行相同文本
+      setTimeout(() => { lastTextRef.current = ""; }, 3000);
+      executingRef.current = false;
+    }
+  }, []);
+
+  // ---- 麦克风切换 ----
+
+  const toggleMic = useCallback(async () => {
+    if (isListeningRef.current) {
+      SpeechRecognitionService.stop();
+      setIsListening(false);
+      isListeningRef.current = false;
+      uiController.setSpeechState("idle");
+    } else {
+      uiController.reset();
+      await SpeechRecognitionService.start();
+    }
+  }, []);
+
+  // ---- 文本输入 ----
+
+  const submitText = useCallback(
+    (text) => {
+      if (!text.trim()) return;
+      if (executingRef.current) return;  // 正在执行中，忽略
+      console.log("[useVoiceDraw] ⌨️ 文本输入:", text);
+      uiController.setFinalTranscript(text);
+      uiController.setSpeechState("processing");
+      executeCommand(text);
+    },
+    [executeCommand]
+  );
+
+  // ---- 模式切换 ----
+
+  const switchMode = useCallback((mode) => {
+    if (mode === "text" && isListeningRef.current) {
+      SpeechRecognitionService.stop();
+      setIsListening(false);
+      isListeningRef.current = false;
+    }
+    uiController.setInputMode(mode);
+    uiController.resetFailCount();
+  }, []);
+
+  // ---- 恢复历史快照 ----
+  const restoreSnapshot = useCallback((entry) => {
+    if (!DrawingService.isReady()) {
+      uiController.addToast("画布未就绪，请稍后重试", "warning");
+      return;
+    }
+    if (!entry.snapshot || !entry.snapshot.elements?.length) {
+      uiController.addToast(`无法恢复：${entry.text?.slice(0, 20)} — 快照数据为空`, "warning");
+      return;
+    }
+    const api = DrawingService._api;
+    api.updateScene({
+      elements: entry.snapshot.elements || [],
+      appState: { selectedElementIds: {}, selectedGroupIds: {} },
+    });
+    // 恢复文件（图片数据）
+    if (entry.snapshot.files && Object.keys(entry.snapshot.files).length > 0) {
+      try { api.addFiles(Object.values(entry.snapshot.files)); } catch(e) {}
+    }
+    api.refresh();
+    uiController.addToast(`已恢复: "${entry.text.slice(0, 30)}..."`, "success");
+    console.log("[useVoiceDraw] 🔄 恢复快照:", entry.id, entry.text.slice(0, 40));
+  }, []);
+
+  const deleteHistory = useCallback((historyId) => {
+    uiController.deleteHistory(historyId);
+  }, []);
+
+  const clearHistory = useCallback(() => {
+    uiController.clearHistory();
+  }, []);
+
+  return {
+    uiState, isListening, inputMode: uiState.inputMode,
+    toggleMic, submitText, switchMode,
+    restoreSnapshot, deleteHistory, clearHistory,
+  };
+}
+
+export default useVoiceDraw;

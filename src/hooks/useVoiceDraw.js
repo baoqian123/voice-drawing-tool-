@@ -15,7 +15,7 @@ import { parseCommand } from "../services/command-parser.js";
 import NlpService from "../services/nlp-service.js";
 import uiController from "../services/ui-controller.js";
 import ContextService from "../services/context-service.js";
-import { nlp as nlpConfig, imageGen as imgConfig, WAKE_WORDS, SLEEP_WORDS, HELP_KEYWORDS } from "../config.js";
+import { nlp as nlpConfig, imageGen as imgConfig } from "../config.js";
 
 export function useVoiceDraw(excalidrawAPI) {
   const [uiState, setUiState] = useState(uiController.getState());
@@ -58,54 +58,19 @@ export function useVoiceDraw(excalidrawAPI) {
       uiController.setTranscript(latest.text);
 
       if (latest.isFinal) {
-        // ★ 收集所有候选文本（按置信度降序）
-        const candidates = latest.alternatives || [{ text: latest.text, confidence: latest.confidence }];
-        const allTexts = candidates.map(c => c.text.trim()).filter(t => {
-          const m = t.replace(/[，,。\.！!？?、\s]/g, "");
-          return m.length >= 2;
-        });
+        const rawText = latest.text.trim();
+        console.log("[useVoiceDraw] 🎤 最终识别:", rawText);
 
-        if (allTexts.length === 0) {
-          console.warn("[useVoiceDraw] ⏭️ 所有候选文本均过短，忽略");
-          return;
-        }
-
-        const rawText = allTexts[0];
-        const confidence = candidates[0]?.confidence || 0;
-        console.log("[useVoiceDraw] 🎤 最终识别:", rawText,
-                    `置信度:${Math.round(confidence * 100)}%`,
-                    allTexts.length > 1 ? `备选:${allTexts.slice(1).join(" | ")}` : "");
-
-        // ★ 低置信度警告
-        if (confidence < 0.5 && allTexts[0].length < 10) {
-          uiController.addToast(`⚠️ 识别置信度较低 (${Math.round(confidence * 100)}%)，建议大声说慢一点或切到文本输入`, "warning");
-        }
-
-        // ★ 唤醒词检测
-        if (WAKE_WORDS.some(w => rawText.includes(w))) {
-          console.log("[useVoiceDraw] 🌅 唤醒词检测到:", rawText);
-          SpeechSynthesisService.speak("语音绘图已启动，请说出绘图指令", { priority: "high" });
-          uiController.addToast("🎤 语音控制已激活", "success");
-          return;
-        }
-
-        // ★ 休眠词检测
-        if (SLEEP_WORDS.some(w => rawText.includes(w))) {
-          console.log("[useVoiceDraw] 🌙 休眠词检测到:", rawText);
-          SpeechSynthesisService.speak("语音控制已暂停", { priority: "high" });
-          SpeechRecognitionService.stop();
-          setIsListening(false);
-          isListeningRef.current = false;
-          uiController.setSpeechState("idle");
-          uiController.addToast("🌙 语音控制已暂停", "info");
+        // 过滤噪音：少于 2 字或纯标点视为无效
+        const meaningful = rawText.replace(/[，,。\.！!？?、\s]/g, "");
+        if (meaningful.length < 2) {
+          console.warn("[useVoiceDraw] ⏭️ 文本过短，忽略:", rawText);
           return;
         }
 
         uiController.setFinalTranscript(rawText);
         uiController.setSpeechState("processing");
-
-        // ★ 多候选尝试：主候选走 LLM，备选走本地快速解析
-        executeWithRetry(allTexts);
+        executeCommand(rawText);
       }
     });
 
@@ -371,46 +336,6 @@ export function useVoiceDraw(excalidrawAPI) {
       setTimeout(() => { lastTextRef.current = ""; }, 3000);
       executingRef.current = false;
     }
-  }, []);
-
-  // ---- 多候选重试（依赖 executeCommand，必须在其后声明）----
-
-  const executeCommandRef = useRef(executeCommand);
-  executeCommandRef.current = executeCommand;
-
-  const executeWithRetry = useCallback(async (candidates) => {
-    // ① 第一个候选：走完整 LLM 解析
-    let text = candidates[0];
-    let success = await executeCommandRef.current(text);
-    if (success) return;
-
-    // ② 后续候选：走本地快速解析（跳过 LLM，降低延迟）
-    for (let i = 1; i < candidates.length; i++) {
-      text = candidates[i];
-      console.log(`[useVoiceDraw] 🔄 尝试备选(${i + 1}/${candidates.length}): "${text}"`);
-      const originalProvider = nlpConfig.provider;
-      nlpConfig.provider = "local";
-      success = await executeCommandRef.current(text);
-      nlpConfig.provider = originalProvider;
-      if (success) {
-        uiController.addToast("🔊 已自动切换到备选识别结果", "info");
-        return;
-      }
-    }
-
-    // ③ 全部失败 → 提示用户
-    const confStr = candidates[0]?.confidence ? ` (置信度 ${Math.round(candidates[0].confidence * 100)}%)` : "";
-    console.warn(`[useVoiceDraw] ❌ 所有候选均无法解析:`, candidates.map(c => c.text));
-    uiController.showError(
-      `未识别到有效绘图指令${confStr}。\n\n` +
-      `你说的是: "${candidates[0]?.text || candidates[0]}"\n\n` +
-      `建议: ① 说慢一点、大声一点\n② 点右侧的快捷指令\n③ 切换文本输入直接打字`,
-      null, false
-    );
-    SpeechSynthesisService.speak(
-      "抱歉，没听清。请说慢一点，或者切换到文本输入直接打字。",
-      { priority: "high" }
-    );
   }, []);
 
   // ---- 麦克风切换 ----

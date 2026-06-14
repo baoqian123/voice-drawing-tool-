@@ -6,6 +6,20 @@
 
 ---
 
+## 🎬 演示视频
+
+<p align="center">
+  <a href="https://www.bilibili.com/video/BV1R6JF6CEML/" target="_blank">
+    <img src="https://img.shields.io/badge/Bilibili-演示视频-00A1D6?style=for-the-badge&logo=bilibili&logoColor=white" alt="Bilibili 演示视频">
+  </a>
+  <br>
+  <a href="https://www.bilibili.com/video/BV1R6JF6CEML/" target="_blank">
+    🔗 bilibili.com/video/BV1R6JF6CEML
+  </a>
+</p>
+
+---
+
 ## 快速开始
 
 ```bash

@@ -184,10 +184,19 @@ function parseSingleCommand(text) {
   ];
   for (const kw of IMAGE_KEYWORDS) {
     if (t.includes(kw)) {
-      // 提取 prompt：关键词后面的全部文本
+      // 提取 prompt：包含关键词上下文的完整描述
       const idx = t.indexOf(kw) + kw.length;
-      let prompt = t.slice(idx).replace(/^[的个张幅]?\s*/u, "").trim() ||
-                   t.replace(kw, "").trim();
+      const afterKw = t.slice(idx).replace(/^[的个张幅]?\s*/u, "").trim();
+      // 如果关键词后内容太短（<4字），取整句话去掉触发词前缀
+      let prompt;
+      if (afterKw.length >= 4) {
+        prompt = afterKw;
+      } else {
+        // 合并：整句去掉 "生成一张" / "画一张" 等前缀
+        prompt = t.replace(/^(生成|画|创建|制作|帮我画|帮我生成)\s*(一张|一幅|一个|一下)?\s*/u, "").trim();
+        if (prompt.length < 4) prompt = t.trim(); // 兜底
+      }
+      prompt = prompt.replace(/[。，,\.！!？?、\s]+$/g, ""); // 去掉尾部标点
       // 检测模型指定: "用gemini生成..." / "用kling画..."
       let model = null;
       const modelMatch = prompt.match(/^(?:用|使用)\s*(gemini|kling|gemini-image|kling-image)\s*/);

@@ -250,6 +250,7 @@ class UIController {
           const { isDeleted, versionNonce, seed, updated, ...essential } = el;
           if (essential.boundElements === undefined) essential.boundElements = null;
           if (essential.groupIds === undefined) essential.groupIds = [];
+          if (essential.index === undefined) essential.index = null;
           return essential;
         });
         entry.snapshot = { elements };

@@ -607,33 +607,36 @@ class DrawingServiceImpl {
     const cx = Math.max(100, this._lastPosition.x);
     const cy = Math.max(100, this._lastPosition.y);
 
-    const imageElement = {
-      type: "image", id: `elem-${fileId}`,
+    const imageSkeleton = {
+      type: "image",
       x: cx, y: cy, width: displayW, height: displayH,
-      fileId, status: "saved", scale: [1, 1], crop: null,
+      fileId, status: "saved", scale: [1, 1],
       strokeColor: "transparent", backgroundColor: "transparent",
       fillStyle: "solid", strokeWidth: 0, roughness: 0, opacity: 100,
       angle: 0, strokeStyle: "solid", roundness: null,
-      seed: Math.floor(Math.random() * 1000000),
-      version: 1, versionNonce: 0, isDeleted: false,
       groupIds: [], frameId: null, boundElements: null,
-      updated: Date.now(), link: null, locked: false, index: null,
+      locked: false,
     };
+
+    // ★ 使用 convertToExcalidrawElements 生成合法元素（自动分配 index）
+    const converted = convertToExcalidrawElements([imageSkeleton]);
+    if (!converted.length) return { success: false, error: "图片元素转换失败" };
 
     const existing = this._api.getSceneElements();
     this._api.updateScene({
-      elements: [...existing, imageElement],
-      appState: { selectedElementIds: { [imageElement.id]: true }, selectedGroupIds: {} },
+      elements: [...existing, ...converted],
+      appState: { selectedElementIds: { [converted[0].id]: true }, selectedGroupIds: {} },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     });
     this._api.refresh();
 
     this._lastPosition = { x: cx + displayW + drawingConfig.elementSpacing, y: cy };
     this._elementCount++;
-    this._recentElements.push({ id: imageElement.id, type: "image", x: cx, y: cy, width: displayW, height: displayH, fileId, color: "transparent", bgColor: "transparent" });
+    const newId = converted[0].id;
+    this._recentElements.push({ id: newId, type: "image", x: cx, y: cy, width: displayW, height: displayH, fileId, color: "transparent", bgColor: "transparent" });
 
-    console.log("[DrawingService] 🟢 文生图插入完成, id:", imageElement.id);
-    return { success: true, elementId: imageElement.id };
+    console.log("[DrawingService] 🟢 文生图插入完成, id:", newId);
+    return { success: true, elementId: newId };
   }
 }
 
